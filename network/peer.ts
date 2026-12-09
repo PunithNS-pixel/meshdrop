@@ -5,7 +5,8 @@ import { WebSocketServer, WebSocket } from "ws";
 import { createCipheriv, createDecipheriv, scryptSync, randomBytes, createHash, randomUUID } from "node:crypto";
 import { readFileSync, writeFileSync, renameSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { createSocket } from "node:dgram";
+import { mdns } from "@libp2p/mdns";
+import { Server as SocketIOServer } from "socket.io";
 import { createServer } from "node:http";
 import { tcp } from "@libp2p/tcp";
 import { noise } from "@libp2p/noise";
@@ -24,6 +25,7 @@ const peer = await createLibp2p({
     listen: [process.env.MESH_LISTEN ?? "/ip4/0.0.0.0/tcp/0"],
   },
   transports: [tcp()],
+  peerDiscovery: process.env.MESH_DISCOVERY === "off" ? [] : [mdns()],
   connectionEncrypters: [noise()],
   streamMuxers: [yamux()],
   services: {
@@ -83,7 +85,7 @@ function remember(m: StoredMessage) {
   } catch (error) { history.clear(); for (const [id, entry] of previous) history.set(id, entry); throw error; }
   return true;
 }
-function emit(m: StoredMessage) { for (const c of wss.clients) if (c.readyState === WebSocket.OPEN) c.send(JSON.stringify({type:"message",message:m})); }
+function emit(m: StoredMessage) { io.emit("mesh",{type:"message",message:m}); for (const c of wss.clients) if (c.readyState === WebSocket.OPEN) c.send(JSON.stringify({type:"message",message:m})); }
 let syncing = false;
 async function syncHistory() {
   if (syncing || pubsub.getPeers(topic).length === 0) return;
@@ -99,11 +101,27 @@ const server = createServer((req,res) => {
     res.end(JSON.stringify({peerId:peer.peerId.toString(),peerCount:peer.getPeers().length,stored:history.size}));
   } else { res.statusCode=404; res.end(JSON.stringify({error:"Not found"})); }
 });
-const wss = new WebSocketServer({ server, maxPayload:262144, verifyClient: ({origin}) => {
+const wss = new WebSocketServer({ server, path:"/legacy", maxPayload:262144, verifyClient: ({origin}) => {
   if (!origin) return true;
   try { const u = new URL(origin); return ["localhost","127.0.0.1","[::1]"].includes(u.hostname) && ["http:","https:"].includes(u.protocol); } catch { return false; }
 }});
+const io = new SocketIOServer(server,{maxHttpBufferSize:262144,cors:{origin:/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/},allowRequest:(req,cb)=>{const origin=req.headers.origin;cb(null,!origin||/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin));}});
 server.listen(bridgePort,"127.0.0.1");
+io.on("connection", socket=>{
+  socket.emit("mesh",{type:"status",peerId:peer.peerId.toString(),peerCount:peer.getPeers().length,peers:peer.getPeers().map(p=>p.toString())});
+  for(const m of history.values()) if(valid(m)) socket.emit("mesh",{type:"message",message:m});
+  socket.on("publish",async incoming=>{
+    try {
+      const m:StoredMessage={id:incoming.id,sender:incoming.sender,text:incoming.text,timestamp:incoming.timestamp,kind:incoming.kind==="file"?"file":incoming.kind==="sos"?"sos":"chat",file:incoming.kind==="file"?incoming.file:undefined,origin:peer.peerId.toString()};
+      if(!valid(m)){socket.emit("mesh",{type:"error",message:"Invalid message"});return;}
+      if(remember(m))emit(m);
+      socket.emit("mesh",{type:"stored",id:m.id});
+      await syncHistory();
+    } catch {socket.emit("mesh",{type:"error",message:"Storage or publication failed"});}
+  });
+});
+peer.addEventListener("peer:discovery",event=>{void peer.dial(event.detail.id).catch(()=>{});});
+
 
 
 
@@ -114,6 +132,7 @@ function broadcastPeerStatus() {
     peers: peer.getPeers().map(p=>p.toString()),
   });
 
+  io.emit("mesh",JSON.parse(payload));
   for (const client of wss.clients) {
     if (client.readyState === WebSocket.OPEN) {
       client.send(payload);
@@ -186,32 +205,6 @@ pubsub.addEventListener("message", async (event) => {
   } catch (error) { console.warn("Invalid message or storage failure", error); }
 });
 pubsub.subscribe(topic);
-// Local multicast discovery fallback (application-specific UDP, not mDNS).
-const discovery = process.env.MESH_DISCOVERY === "off" ? null : createSocket({type:"udp4",reuseAddr:true});
-const group = "239.255.77.77";
-const discoveryPort = 47777;
-const dialing = new Set<string>();
-function announce() {
-  const addresses = peer.getMultiaddrs().map(a=>a.toString()).filter(a=>a.startsWith("/ip4/") && !a.startsWith("/ip4/127.") && !a.startsWith("/ip4/0.0.0.0/"));
-  if (addresses.length) discovery?.send(JSON.stringify({app:"meshdrop-discovery-v1",addresses}),discoveryPort,group,()=>{});
-}
-discovery?.on("error",e=>console.warn("Discovery:",e.message));
-discovery?.on("message",async (raw,remote)=>{
-  if(raw.length>4096) return;
-  try {
-    const data=JSON.parse(raw.toString());
-    if(data.app!=="meshdrop-discovery-v1" || !Array.isArray(data.addresses)) return;
-    for(const address of data.addresses.slice(0,8)){
-      if(typeof address!=="string" || !address.startsWith("/ip4/"+remote.address+"/tcp/")) continue;
-      const id=address.split("/p2p/")[1];
-      if(!id || id===peer.peerId.toString() || peer.getPeers().some(p=>p.toString()===id) || dialing.has(id)) continue;
-      dialing.add(id);
-      try { await peer.dial(multiaddr(address),{signal:AbortSignal.timeout(5000)}); } catch {} finally { dialing.delete(id); }
-    }
-  } catch {}
-});
-discovery?.bind(discoveryPort,()=>{try { discovery.addMembership(group); discovery.setMulticastTTL(1); announce(); } catch(e){console.warn("Multicast unavailable",e);} });
-const discoveryTimer=setInterval(announce,5000);
 const syncTimer = setInterval(() => void syncHistory(), 15000);
 
 console.log("Subscribed to topic:", topic);
@@ -326,8 +319,7 @@ if (targetAddress) {
 
 process.on("SIGINT", async () => {
   clearInterval(syncTimer);
-  clearInterval(discoveryTimer);
-  try { discovery?.close(); } catch {}
+  io.close();
   server.close();
   for (const c of wss.clients) c.terminate();
   wss.close();
