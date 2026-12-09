@@ -4,6 +4,7 @@ import {
   publishLocalMessage,
   subscribeToMessages,
   subscribeToStored,
+  subscribeToPeers,
   subscribeToNetworkStatus,
   subscribeToPeerCount,
   type MeshMessage,
@@ -27,12 +28,15 @@ function statusLabel(status: NetworkStatus) {
 export default function App() {
   const [messages, setMessages] = useState<MeshMessage[]>([]);
   const [outgoing, setOutgoing] = useState<Record<string,boolean>>({});
+  const [peers,setPeers]=useState<string[]>([]);
+  const [fileError,setFileError]=useState("");
   const [draft, setDraft] = useState("");
   const [networkStatus, setNetworkStatus] =
     useState<NetworkStatus>("disconnected");
   const [peerCount, setPeerCount] = useState(0);
 
   useEffect(() => {
+    const unsubscribePeers=subscribeToPeers(setPeers);
     const unsubscribeStored = subscribeToStored(id => setOutgoing(previous => ({...previous,[id]:true})));
     const unsubscribeMessages = subscribeToMessages((message) => {
       setMessages((previous) => {
@@ -51,6 +55,7 @@ export default function App() {
       subscribeToPeerCount(setPeerCount);
 
     return () => {
+      unsubscribePeers();
       unsubscribeStored();
       unsubscribeMessages();
       unsubscribeStatus();
@@ -72,6 +77,19 @@ export default function App() {
     setDraft("");
   }
 
+  async function sendFile(file:File) {
+    setFileError("");
+    if(file.size>131072){setFileError("Maximum attachment size is 128 KiB.");return;}
+    try {
+      const bytes=new Uint8Array(await file.arrayBuffer());
+      let binary=""; for(const b of bytes) binary+=String.fromCharCode(b);
+      const message=publishLocalMessage(DEVICE_NAME,"Attachment: "+file.name.slice(0,200),{name:file.name.slice(0,200),data:btoa(binary)});
+      setOutgoing(previous=>({...previous,[message.id]:previous[message.id]??false}));
+    } catch {setFileError("Could not read file.");}
+  }
+  function download(file:{name:string;data:string}){
+    try {const bytes=Uint8Array.from(atob(file.data),c=>c.charCodeAt(0));const url=URL.createObjectURL(new Blob([bytes],{type:"application/octet-stream"}));const a=document.createElement("a");a.href=url;a.download=file.name.replace(/[/\\]/g,"_");a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);} catch {setFileError("Invalid attachment.");}
+  }
   return (
     <main className="app-shell">
       <header className="topbar">
@@ -130,6 +148,7 @@ export default function App() {
             </div>
           </div>
 
+          <div className="network-info"><div><strong>Direct links</strong><div aria-label="Local network topology">This device {peers.map(p=><div key={p} title={p}>↳ {p.slice(0,14)}…</div>)}</div></div></div>
           <div className="sidebar-note">
             <strong>Prototype status</strong>
             <p>
@@ -160,14 +179,14 @@ export default function App() {
                 </p>
               </div>
             ) : (
-              messages.map((message) => {
+              messages.filter(m=>m.kind!=="receipt").map((message) => {
                 const emergency = message.text.startsWith("🚨");
 
                 return (
                   <article className="message" key={message.id}>
                     <div className="message-meta">
                       <strong>{message.sender}</strong>
-                      {message.id in outgoing && <small>{outgoing[message.id] ? "Saved on local peer · remote receipt unconfirmed" : "Awaiting local storage"}</small>}
+                      {message.id in outgoing && <small>{outgoing[message.id] ? (messages.some(m=>m.kind==="receipt"&&m.receiptFor===message.id) ? "Remote peer reports stored" : "Saved locally · remote receipt unconfirmed") : "Awaiting local storage"}</small>}
                       <time>
                         {new Date(
                           message.timestamp
@@ -183,6 +202,7 @@ export default function App() {
                       }
                     >
                       {message.text}
+                      {message.kind==="file" && message.file && <button type="button" onClick={()=>download(message.file!)}>Save attachment</button>}
                     </div>
                   </article>
                 );
@@ -219,6 +239,8 @@ export default function App() {
             </button>
           </form>
 
+          <label>Share file (up to 128 KiB) <input type="file" onChange={e=>{const file=e.target.files?.[0];if(file)void sendFile(file);e.target.value="";}}/></label>
+          {fileError && <p role="alert">{fileError}</p>}
           <footer className="chat-footer">
             {networkStatus === "connected"
               ? "Connected to the local bridge. End-to-end peer delivery must be verified separately."
