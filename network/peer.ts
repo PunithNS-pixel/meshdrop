@@ -73,7 +73,7 @@ function remember(m: StoredMessage) {
   const previous = new Map(history);
   history.set(m.id, m);
   for (const [id, entry] of history) if (!valid(entry)) history.delete(id);
-  while (history.size > MAX_MESSAGES) {
+  while (history.size > MAX_MESSAGES || [...history.values()].reduce((n,x)=>n+(x.file?.data.length??0),0)>8*1024*1024) {
     const victim = [...history.values()].find(x => x.kind !== "sos") ?? history.values().next().value!;
     history.delete(victim.id);
   }
@@ -173,14 +173,14 @@ wss.on("listening", () => {
 );
 });
 
-pubsub.addEventListener("message", (event) => {
+pubsub.addEventListener("message", async (event) => {
   try {
     const m = unseal(event.detail.data.subarray());
     if (valid(m) && remember(m)) {
       emit(m);
       if (m.kind !== "receipt" && m.origin && m.origin !== peer.peerId.toString()) {
         const receipt:StoredMessage = {id:createHash("sha256").update(m.id+":"+peer.peerId.toString()).digest("hex"),sender:peer.peerId.toString(),text:"Peer stored message",timestamp:Date.now(),kind:"receipt",receiptFor:m.id,origin:peer.peerId.toString()};
-        if (remember(receipt)) emit(receipt);
+        if (remember(receipt)) { emit(receipt); try { await pubsub.publish(topic,seal(receipt)); } catch {} }
       }
     }
   } catch (error) { console.warn("Invalid message or storage failure", error); }
