@@ -36,7 +36,7 @@ const peer = await createLibp2p({
 const secret = process.env.MESH_ROOM_SECRET;
 if (secret && secret.length < 16) throw new Error("MESH_ROOM_SECRET must be at least 16 characters");
 const roomKey = secret ? scryptSync(secret,"meshdrop-room-v2",32) : undefined;
-const topic = "meshdrop/emergency/2/" + (roomKey ? createHash("sha256").update(roomKey).digest("hex").slice(0,32) : "public");
+const topic = "meshdrop/emergency/3/" + (roomKey ? createHash("sha256").update(roomKey).digest("hex").slice(0,32) : "public");
 function seal(data: unknown) {
   const raw = Buffer.from(JSON.stringify(data));
   if (!roomKey) return raw;
@@ -84,7 +84,7 @@ function decryptDirect(d:NonNullable<StoredMessage["direct"]>){
  const key=privateKeyFor(d.recipient===ownId?d.senderKey:d.recipientKey,iv),cipher=createDecipheriv("aes-256-gcm",key,iv);
  cipher.setAuthTag(raw.subarray(-16));return Buffer.concat([cipher.update(raw.subarray(0,-16)),cipher.final()]).toString("utf8");
 }
-const storePath = join(storeDir, roomKey ? "messages-"+topic.split("/").at(-1)+".bin" : "messages.json");
+const storePath = join(storeDir, roomKey ? "messages-v3-"+topic.split("/").at(-1)+".bin" : "messages-v3.json");
 type StoredMessage = { id: string; sender: string; text: string; timestamp: number; kind?: "sos" | "chat" | "file" | "receipt"; file?: {name:string; data:string}; origin?:string; receiptFor?:string; authorKey?:string; signature?:string; direct?:{recipient:string;senderKey:string;recipientKey:string;iv:string;ciphertext:string}; };
 const history = new Map<string, StoredMessage>();
 const MAX_AGE = 24 * 60 * 60 * 1000;
