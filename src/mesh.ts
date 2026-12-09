@@ -1,5 +1,9 @@
 import { io, type Socket } from "socket.io-client";
 
+export type PublicIdentity={signPublic:string;boxPublic:string};
+let identity:PublicIdentity|undefined;
+const identityListeners=new Set<(v:PublicIdentity)=>void>();
+export function subscribeToIdentity(fn:(v:PublicIdentity)=>void){identityListeners.add(fn);if(identity)fn(identity);return ()=>{identityListeners.delete(fn);};}
 export type MeshMessage = {
   id: string;
   sender: string;
@@ -9,6 +13,7 @@ export type MeshMessage = {
   file?: {name:string;data:string};
   origin?:string;
   receiptFor?:string;
+  recipient?:PublicIdentity;
 };
 
 export type MessageListener = (message: MeshMessage) => void;
@@ -132,9 +137,11 @@ function connectToBridge() {
         id?: string;
         peerCount?: number;
         peers?: string[];
+        identity?:PublicIdentity;
         message?: MeshMessage;
       };
 
+      if(data.type==="identity"&&data.identity){identity=data.identity;for(const fn of identityListeners)fn(identity);}
       if(Array.isArray(data.peers)){currentPeers=data.peers.filter(x=>typeof x==="string");for(const fn of peerListListeners)fn(currentPeers);}
       if(data.type==="stored" && typeof data.id==="string") { pendingMessages.delete(data.id); for(const listener of receiptListeners) listener(data.id); }
       if (
@@ -222,6 +229,7 @@ export function publishLocalMessage(
   sender: string,
   text: string,
   file?: {name:string;data:string},
+  recipient?:PublicIdentity,
 ): MeshMessage {
   const message: MeshMessage = {
     id: crypto.randomUUID(),
@@ -230,6 +238,7 @@ export function publishLocalMessage(
     timestamp: Date.now(),
     kind: file ? "file" : text.startsWith("🚨") ? "sos" : "chat",
     file,
+    recipient,
   };
 
   // Display immediately and publish through the bridge.
