@@ -3,6 +3,8 @@ import { createLibp2p } from "libp2p";
 import { gossipsub } from "@libp2p/gossipsub";
 import { WebSocketServer, WebSocket } from "ws";
 import { randomUUID } from "node:crypto";
+import { readFileSync, writeFileSync, renameSync, mkdirSync } from "node:fs";
+import { join } from "node:path";
 import { tcp } from "@libp2p/tcp";
 import { noise } from "@libp2p/noise";
 import { yamux } from "@libp2p/yamux";
@@ -17,7 +19,7 @@ const decoder = new TextDecoder();
 
 const peer = await createLibp2p({
   addresses: {
-    listen: ["/ip4/127.0.0.1/tcp/0"],
+    listen: [process.env.MESH_LISTEN ?? "/ip4/0.0.0.0/tcp/0"],
   },
   transports: [tcp()],
   connectionEncrypters: [noise()],
@@ -36,7 +38,41 @@ const bridgePort = Number(
   process.env.MESH_BRIDGE_PORT ?? 8787,
 );
 
+const storeDir = process.env.MESH_DATA_DIR ?? `.meshdrop/${bridgePort}`;
+mkdirSync(storeDir, { recursive: true, mode: 0o700 });
+const storePath = join(storeDir, "messages.json");
+type StoredMessage = { id: string; sender: string; text: string; timestamp: number; kind?: "sos" | "chat"; };
+const history = new Map<string, StoredMessage>();
+const MAX_AGE = 24 * 60 * 60 * 1000;
+const MAX_MESSAGES = 500;
+function valid(m: any): m is StoredMessage {
+  return m && typeof m.id === "string" && m.id.length <= 100 && typeof m.sender === "string" && m.sender.length <= 100 && typeof m.text === "string" && m.text.length <= 8000 && Number.isFinite(m.timestamp) && m.timestamp > Date.now() - MAX_AGE && m.timestamp < Date.now() + 60000;
+}
+try { for (const m of JSON.parse(readFileSync(storePath, "utf8"))) if (valid(m)) history.set(m.id, m); } catch (e: any) { if (e.code !== "ENOENT") throw e; }
+function remember(m: StoredMessage) {
+  if (history.has(m.id)) return false;
+  history.set(m.id, m);
+  for (const [id, entry] of history) if (!valid(entry)) history.delete(id);
+  while (history.size > MAX_MESSAGES) {
+    const victim = [...history.values()].find(x => x.kind !== "sos") ?? history.values().next().value!;
+    history.delete(victim.id);
+  }
+  writeFileSync(storePath + ".tmp", JSON.stringify([...history.values()]), { mode: 0o600 });
+  renameSync(storePath + ".tmp", storePath);
+  return true;
+}
+function emit(m: StoredMessage) { for (const c of wss.clients) if (c.readyState === WebSocket.OPEN) c.send(JSON.stringify({type:"message",message:m})); }
+let syncing = false;
+async function syncHistory() {
+  if (syncing || pubsub.getPeers(topic).length === 0) return;
+  syncing = true;
+  try {
+    const items = [...history.values()].filter(valid).sort((a,b) => Number(b.kind === "sos") - Number(a.kind === "sos"));
+    for (const m of items) { try { await pubsub.publish(topic, encoder.encode(JSON.stringify(m))); } catch { /* retry on next sync */ } }
+  } finally { syncing = false; }
+}
 const wss = new WebSocketServer({
+  maxPayload: 65536,
   host: "127.0.0.1",
   port: bridgePort,
 });
@@ -70,6 +106,7 @@ wss.on("connection", (socket) => {
 
 
   
+for (const m of history.values()) if (valid(m)) socket.send(JSON.stringify({type:"message",message:m}));
 socket.on("message", async (raw) => {
   try {
     const payload = JSON.parse(raw.toString());
@@ -86,38 +123,12 @@ socket.on("message", async (raw) => {
       sender: incoming.sender,
       text: incoming.text,
       timestamp: incoming.timestamp ?? Date.now(),
-    };
-
-    if (
-      typeof message.sender !== "string" ||
-      typeof message.text !== "string"
-    ) {
-      console.warn("Ignoring malformed message.");
-      return;
-    }
-
-    const deadline = Date.now() + 10_000;
-
-    while (
-      pubsub.getPeers(topic).length === 0 &&
-      Date.now() < deadline
-    ) {
-      await new Promise((resolve) => setTimeout(resolve, 500));
-    }
-
-    if (pubsub.getPeers(topic).length === 0) {
-      console.warn(
-        "Message not broadcast: no peers subscribed to the topic.",
-      );
-      return;
-    }
-
-    await pubsub.publish(
-      topic,
-      encoder.encode(JSON.stringify(message)),
-    );
-
-    console.log("Browser message published:", message.text);
+      kind: incoming.kind === "sos" || (typeof incoming.text === "string" && incoming.text.startsWith("🚨")) ? "sos" : "chat",
+    } as StoredMessage;
+    if (!valid(message)) return;
+    if (remember(message)) emit(message);
+    socket.send(JSON.stringify({type:"stored",id:message.id}));
+    await syncHistory();
   } catch (error) {
     console.error("WebSocket publish failed:", error);
   }
@@ -131,40 +142,13 @@ wss.on("listening", () => {
 });
 
 pubsub.addEventListener("message", (event) => {
-  const raw = decoder.decode(event.detail.data.subarray());
-
-  let message;
-
   try {
-    message = JSON.parse(raw);
-  } catch {
-    message = {
-      id: randomUUID(),
-      sender: event.detail.from.toString(),
-      text: raw,
-      timestamp: Date.now(),
-    };
-  }
-
-  console.log(
-    "\nBroadcast received from",
-    event.detail.from.toString(),
-    message.text,
-  );
-
-  for (const client of wss.clients) {
-    if (client.readyState === WebSocket.OPEN) {
-      client.send(
-        JSON.stringify({
-          type: "message",
-          message,
-        }),
-      );
-    }
-  }
+    const m = JSON.parse(decoder.decode(event.detail.data.subarray()));
+    if (valid(m) && remember(m)) emit(m);
+  } catch (error) { console.warn("Invalid message or storage failure", error); }
 });
-
 pubsub.subscribe(topic);
+const syncTimer = setInterval(() => void syncHistory(), 15000);
 
 console.log("Subscribed to topic:", topic);
 
@@ -277,6 +261,8 @@ if (targetAddress) {
 }
 
 process.on("SIGINT", async () => {
+  clearInterval(syncTimer);
+  for (const c of wss.clients) c.terminate();
   wss.close();
   await peer.stop();
   process.exit(0);
