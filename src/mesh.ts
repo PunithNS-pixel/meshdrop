@@ -4,7 +4,10 @@ export type MeshMessage = {
   sender: string;
   text: string;
   timestamp: number;
-  kind?: "chat" | "sos";
+  kind?: "chat" | "sos" | "file" | "receipt";
+  file?: {name:string;data:string};
+  origin?:string;
+  receiptFor?:string;
 };
 
 export type MessageListener = (message: MeshMessage) => void;
@@ -21,6 +24,9 @@ const listeners = new Set<MessageListener>();
 const statusListeners = new Set<StatusListener>();
 const peerCountListeners = new Set<PeerCountListener>();
 
+const peerListListeners = new Set<(peers:string[])=>void>();
+let currentPeers:string[]=[];
+export function subscribeToPeers(listener:(peers:string[])=>void){peerListListeners.add(listener);listener(currentPeers);return ()=>{peerListListeners.delete(listener);};}
 const pendingMessages = new Map<string, MeshMessage>();
 const receiptListeners = new Set<(id:string)=>void>();
 export function subscribeToStored(listener:(id:string)=>void) { receiptListeners.add(listener); return ()=>{receiptListeners.delete(listener);}; }
@@ -131,9 +137,11 @@ function connectToBridge() {
         type?: string;
         id?: string;
         peerCount?: number;
+        peers?: string[];
         message?: MeshMessage;
       };
 
+      if(Array.isArray(data.peers)){currentPeers=data.peers.filter(x=>typeof x==="string");for(const fn of peerListListeners)fn(currentPeers);}
       if(data.type==="stored" && typeof data.id==="string") { pendingMessages.delete(data.id); for(const listener of receiptListeners) listener(data.id); }
       if (
         typeof data.peerCount === "number" &&
@@ -165,6 +173,7 @@ function connectToBridge() {
 
     setNetworkStatus("disconnected");
     setPeerCount(0);
+    currentPeers=[];for(const fn of peerListListeners)fn(currentPeers);
 
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
@@ -218,13 +227,15 @@ export function subscribeToPeerCount(
 export function publishLocalMessage(
   sender: string,
   text: string,
+  file?: {name:string;data:string},
 ): MeshMessage {
   const message: MeshMessage = {
     id: crypto.randomUUID(),
     sender,
     text,
     timestamp: Date.now(),
-    kind: text.startsWith("🚨") ? "sos" : "chat",
+    kind: file ? "file" : text.startsWith("🚨") ? "sos" : "chat",
+    file,
   };
 
   // Display immediately and publish through the bridge.
