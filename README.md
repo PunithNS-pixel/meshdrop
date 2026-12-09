@@ -37,10 +37,16 @@ Replace FIRST_PEER_MULTIADDRESS with the actual printed address. Open the Vite U
 - Disconnect the Internet but preserve local links, repeat.
 - Stop B and check no claims of remote delivery; reconnect and verify eventual receipt.
 
-History is local plaintext, bounded to 500 messages, with a 24-hour forwarding window and SOS-first periodic replay (15 seconds). Local storage acknowledgement is not remote delivery confirmation. Browser pending messages are in memory only until acknowledged. GossipSub replay is best-effort; no guarantee across permanent partitions. Peer identity is not persistent across restarts. Do not expose the loopback bridge or trust unknown peers. Local multicast, Noise transport encryption, and health API do not constitute authenticated application-level E2EE, mDNS, or Socket.IO.
+History is plaintext in public mode, bounded to 500 messages, with a 24-hour forwarding window and SOS-first periodic replay (15 seconds). Local storage acknowledgement is not remote delivery confirmation. Browser pending messages are in memory only until acknowledged. GossipSub replay is best-effort; no guarantee across permanent partitions. Peer identity is not persistent across restarts. Do not expose the loopback bridge or trust unknown peers. Local multicast, Noise transport encryption, and health API do not constitute authenticated application-level E2EE, mDNS, or Socket.IO.
 
 ## Remaining work
 
-Exact mDNS and Socket.IO integration; authenticated recipient-specific messaging and delivery receipts; end-to-end encryption and key management; file/image transfer; full network visualization and performance evaluation; native mobile app and voice/video; real multi-device and failure testing.
+Exact mDNS and Socket.IO integration; authenticated recipient-specific messaging and independently verifiable delivery receipts; recipient-specific end-to-end encryption and key management; large/chunked file transfer; full network visualization and performance evaluation; native mobile app and voice/video; real multi-device and failure testing.
 
 No build, lint, or physical network tests have been executed in the editing environment.
+
+## Phase II additions
+
+For a private room, generate a strong random secret with `openssl rand -hex 32` and enter the same secret privately on each participating device before starting its backend: `MESH_ROOM_SECRET='YOUR_SHARED_SECRET' npm run peer`. Do not publish the secret or use the literal placeholder. Room messages and room history use AES-256-GCM; any room member can read or forge room messages, so this is not recipient-specific E2EE or independently authenticated receipts. Public mode remains available. All relaying peers must share the room secret. Restarting with a different secret selects a different history file.
+
+Use the file selector to send files/images up to 128 KiB; attachments are downloaded rather than executed or automatically opened. The cache is bounded by message count and attachment bytes. The sidebar lists actual direct connections, not a complete network map. A remote storage report is a best-effort protocol message, not proof that a human saw an alert. Test attachments by comparing SHA-256 hashes before/after download; test wrong-secret isolation and restart recovery. These additions have not been runtime verified.
