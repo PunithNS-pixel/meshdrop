@@ -1,7 +1,6 @@
 
 import { createLibp2p } from "libp2p";
 import { gossipsub } from "@libp2p/gossipsub";
-import { WebSocketServer, WebSocket } from "ws";
 import { createCipheriv, createDecipheriv, scryptSync, randomBytes, createHash, randomUUID } from "node:crypto";
 import { readFileSync, writeFileSync, renameSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
@@ -85,7 +84,7 @@ function remember(m: StoredMessage) {
   } catch (error) { history.clear(); for (const [id, entry] of previous) history.set(id, entry); throw error; }
   return true;
 }
-function emit(m: StoredMessage) { io.emit("mesh",{type:"message",message:m}); for (const c of wss.clients) if (c.readyState === WebSocket.OPEN) c.send(JSON.stringify({type:"message",message:m})); }
+function emit(m: StoredMessage) { io.emit("mesh",{type:"message",message:m}); }
 let syncing = false;
 async function syncHistory() {
   if (syncing || pubsub.getPeers(topic).length === 0) return;
@@ -101,10 +100,6 @@ const server = createServer((req,res) => {
     res.end(JSON.stringify({peerId:peer.peerId.toString(),peerCount:peer.getPeers().length,stored:history.size}));
   } else { res.statusCode=404; res.end(JSON.stringify({error:"Not found"})); }
 });
-const wss = new WebSocketServer({ server, path:"/legacy", maxPayload:262144, verifyClient: ({origin}) => {
-  if (!origin) return true;
-  try { const u = new URL(origin); return ["localhost","127.0.0.1","[::1]"].includes(u.hostname) && ["http:","https:"].includes(u.protocol); } catch { return false; }
-}});
 const io = new SocketIOServer(server,{maxHttpBufferSize:262144,cors:{origin:/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/},allowRequest:(req,cb)=>{const origin=req.headers.origin;cb(null,!origin||/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin));}});
 server.listen(bridgePort,"127.0.0.1");
 io.on("connection", socket=>{
@@ -133,64 +128,7 @@ function broadcastPeerStatus() {
   });
 
   io.emit("mesh",JSON.parse(payload));
-  for (const client of wss.clients) {
-    if (client.readyState === WebSocket.OPEN) {
-      client.send(payload);
-    }
-  }
 }
-
-
-wss.on("connection", (socket) => {
-  console.log("Browser connected to MESHDROP bridge.");
-
-  socket.send(
-    JSON.stringify({
-      type: "status",
-      status: "connected",
-      peerId: peer.peerId.toString(),
-      peerCount: peer.getPeers().length,
-    }),
-  );
-
-
-  
-for (const m of history.values()) if (valid(m)) socket.send(JSON.stringify({type:"message",message:m}));
-socket.on("message", async (raw) => {
-  try {
-    const payload = JSON.parse(raw.toString());
-
-    if (payload.type !== "publish" || !payload.message) {
-      console.warn("Ignoring invalid bridge payload.");
-      return;
-    }
-
-    const incoming = payload.message;
-
-    const message = {
-      id: incoming.id ?? randomUUID(),
-      sender: incoming.sender,
-      text: incoming.text,
-      timestamp: incoming.timestamp ?? Date.now(),
-      kind: incoming.kind === "file" ? "file" : incoming.kind === "sos" || (typeof incoming.text === "string" && incoming.text.startsWith("🚨")) ? "sos" : "chat",
-      file: incoming.kind === "file" ? incoming.file : undefined,
-      origin: peer.peerId.toString(),
-    } as StoredMessage;
-    if (!valid(message)) return;
-    if (remember(message)) emit(message);
-    socket.send(JSON.stringify({type:"stored",id:message.id}));
-    await syncHistory();
-  } catch (error) {
-    console.error("WebSocket publish failed:", error);
-  }
-});
-});
-
-wss.on("listening", () => {
-  console.log(
-  `Browser bridge listening on ws://127.0.0.1:${bridgePort}`,
-);
-});
 
 pubsub.addEventListener("message", async (event) => {
   try {
@@ -321,8 +259,6 @@ process.on("SIGINT", async () => {
   clearInterval(syncTimer);
   io.close();
   server.close();
-  for (const c of wss.clients) c.terminate();
-  wss.close();
   await peer.stop();
   process.exit(0);
 });
