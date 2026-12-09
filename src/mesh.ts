@@ -4,6 +4,7 @@ export type MeshMessage = {
   sender: string;
   text: string;
   timestamp: number;
+  kind?: "chat" | "sos";
 };
 
 export type MessageListener = (message: MeshMessage) => void;
@@ -20,7 +21,9 @@ const listeners = new Set<MessageListener>();
 const statusListeners = new Set<StatusListener>();
 const peerCountListeners = new Set<PeerCountListener>();
 
-const pendingMessages: MeshMessage[] = [];
+const pendingMessages = new Map<string, MeshMessage>();
+const receiptListeners = new Set<(id:string)=>void>();
+export function subscribeToStored(listener:(id:string)=>void) { receiptListeners.add(listener); return ()=>{receiptListeners.delete(listener);}; }
 const seenMessageIds = new Set<string>();
 
 let socket: WebSocket | null = null;
@@ -68,8 +71,8 @@ function notifyListeners(message: MeshMessage) {
 }
 
 function sendToBridge(message: MeshMessage) {
+  pendingMessages.set(message.id,message);
   if (!socket || socket.readyState !== WebSocket.OPEN) {
-    pendingMessages.push(message);
     connectToBridge();
     return;
   }
@@ -95,7 +98,7 @@ function connectToBridge() {
 
   const params = new URLSearchParams(window.location.search);
   const requestedPort = params.get("bridge");
-  const bridgePort = requestedPort === "8788" ? "8788" : "8787";
+  const bridgePort = requestedPort && /^\d{1,5}$/.test(requestedPort) && Number(requestedPort)>0 && Number(requestedPort)<=65535 ? requestedPort : "8787";
 
   const connection = new WebSocket(
     `ws://127.0.0.1:${bridgePort}`,
@@ -112,17 +115,7 @@ function connectToBridge() {
     setNetworkStatus("connected");
 
     // Send messages that were queued while disconnected.
-    while (
-      pendingMessages.length > 0 &&
-      connection.readyState === WebSocket.OPEN
-    ) {
-      const message = pendingMessages.shift()!;
-
-      connection.send(JSON.stringify({
-        type: "publish",
-        message,
-      }));
-    }
+    for (const message of pendingMessages.values()) connection.send(JSON.stringify({type:"publish",message}));
   });
 
   // Receive peer count and chat messages.
@@ -136,10 +129,12 @@ function connectToBridge() {
 
       const data = payload as {
         type?: string;
+        id?: string;
         peerCount?: number;
         message?: MeshMessage;
       };
 
+      if(data.type==="stored" && typeof data.id==="string") { pendingMessages.delete(data.id); for(const listener of receiptListeners) listener(data.id); }
       if (
         typeof data.peerCount === "number" &&
         Number.isFinite(data.peerCount)
@@ -229,6 +224,7 @@ export function publishLocalMessage(
     sender,
     text,
     timestamp: Date.now(),
+    kind: text.startsWith("🚨") ? "sos" : "chat",
   };
 
   // Display immediately and publish through the bridge.
