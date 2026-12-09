@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import {
   publishLocalMessage,
   subscribeToMessages,
+  subscribeToStored,
   subscribeToNetworkStatus,
   subscribeToPeerCount,
   type MeshMessage,
@@ -25,12 +26,14 @@ function statusLabel(status: NetworkStatus) {
 
 export default function App() {
   const [messages, setMessages] = useState<MeshMessage[]>([]);
+  const [outgoing, setOutgoing] = useState<Record<string,boolean>>({});
   const [draft, setDraft] = useState("");
   const [networkStatus, setNetworkStatus] =
     useState<NetworkStatus>("disconnected");
   const [peerCount, setPeerCount] = useState(0);
 
   useEffect(() => {
+    const unsubscribeStored = subscribeToStored(id => setOutgoing(previous => ({...previous,[id]:true})));
     const unsubscribeMessages = subscribeToMessages((message) => {
       setMessages((previous) => {
         if (previous.some((item) => item.id === message.id)) {
@@ -48,6 +51,7 @@ export default function App() {
       subscribeToPeerCount(setPeerCount);
 
     return () => {
+      unsubscribeStored();
       unsubscribeMessages();
       unsubscribeStatus();
       unsubscribePeerCount();
@@ -59,11 +63,12 @@ export default function App() {
 
     if (!text) return;
 
-    publishLocalMessage(
+    const message = publishLocalMessage(
       DEVICE_NAME,
       emergency ? `🚨 EMERGENCY: ${text}` : text,
     );
 
+    setOutgoing(previous => ({...previous,[message.id]:previous[message.id] ?? false}));
     setDraft("");
   }
 
@@ -162,6 +167,7 @@ export default function App() {
                   <article className="message" key={message.id}>
                     <div className="message-meta">
                       <strong>{message.sender}</strong>
+                      {message.id in outgoing && <small>{outgoing[message.id] ? "Saved on local peer · remote receipt unconfirmed" : "Awaiting local storage"}</small>}
                       <time>
                         {new Date(
                           message.timestamp
@@ -192,6 +198,7 @@ export default function App() {
             }}
           >
             <input
+              maxLength={7900}
               value={draft}
               onChange={(event) => setDraft(event.target.value)}
               placeholder="Write a message..."
