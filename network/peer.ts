@@ -2,7 +2,7 @@
 import { createLibp2p } from "libp2p";
 import { gossipsub } from "@libp2p/gossipsub";
 import { WebSocketServer, WebSocket } from "ws";
-import { randomUUID } from "node:crypto";
+import { createCipheriv, createDecipheriv, scryptSync, randomBytes, createHash, randomUUID } from "node:crypto";
 import { readFileSync, writeFileSync, renameSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { createSocket } from "node:dgram";
@@ -32,7 +32,24 @@ const peer = await createLibp2p({
   },
 });
 
-const topic = "meshdrop/emergency/1.0.0";
+const secret = process.env.MESH_ROOM_SECRET;
+if (secret && secret.length < 16) throw new Error("MESH_ROOM_SECRET must be at least 16 characters");
+const roomKey = secret ? scryptSync(secret,"meshdrop-room-v2",32) : undefined;
+const topic = "meshdrop/emergency/2/" + (roomKey ? createHash("sha256").update(roomKey).digest("hex").slice(0,32) : "public");
+function seal(data: unknown) {
+  const raw = Buffer.from(JSON.stringify(data));
+  if (!roomKey) return raw;
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm",roomKey,iv);
+  return Buffer.concat([iv,cipher.update(raw),cipher.final(),cipher.getAuthTag()]);
+}
+function unseal(data: Uint8Array) {
+  const raw = Buffer.from(data);
+  if (!roomKey) return JSON.parse(raw.toString());
+  const decipher = createDecipheriv("aes-256-gcm",roomKey,raw.subarray(0,12));
+  decipher.setAuthTag(raw.subarray(-16));
+  return JSON.parse(Buffer.concat([decipher.update(raw.subarray(12,-16)),decipher.final()]).toString());
+}
 
 const pubsub = peer.services.pubsub;
 
@@ -42,15 +59,15 @@ const bridgePort = Number(
 
 const storeDir = process.env.MESH_DATA_DIR ?? `.meshdrop/${bridgePort}`;
 mkdirSync(storeDir, { recursive: true, mode: 0o700 });
-const storePath = join(storeDir, "messages.json");
-type StoredMessage = { id: string; sender: string; text: string; timestamp: number; kind?: "sos" | "chat"; };
+const storePath = join(storeDir, roomKey ? "messages-"+topic.split("/").at(-1)+".bin" : "messages.json");
+type StoredMessage = { id: string; sender: string; text: string; timestamp: number; kind?: "sos" | "chat" | "file" | "receipt"; file?: {name:string; data:string}; origin?:string; receiptFor?:string; };
 const history = new Map<string, StoredMessage>();
 const MAX_AGE = 24 * 60 * 60 * 1000;
 const MAX_MESSAGES = 500;
 function valid(m: any): m is StoredMessage {
-  return m && typeof m.id === "string" && m.id.length <= 100 && typeof m.sender === "string" && m.sender.length <= 100 && typeof m.text === "string" && m.text.length <= 8000 && Number.isFinite(m.timestamp) && m.timestamp > Date.now() - MAX_AGE && m.timestamp < Date.now() + 60000;
+  return m && typeof m.id === "string" && m.id.length <= 100 && typeof m.sender === "string" && m.sender.length <= 100 && typeof m.text === "string" && m.text.length <= 8000 && (m.kind !== "file" || (typeof m.file?.name === "string" && m.file.name.length <= 200 && typeof m.file.data === "string" && m.file.data.length <= 174764 && /^[A-Za-z0-9+/]*={0,2}$/.test(m.file.data))) && (m.kind !== "receipt" || (typeof m.receiptFor === "string" && m.receiptFor.length <= 100 && typeof m.origin === "string")) && Number.isFinite(m.timestamp) && m.timestamp > Date.now() - MAX_AGE && m.timestamp < Date.now() + 60000;
 }
-try { for (const m of JSON.parse(readFileSync(storePath, "utf8"))) if (valid(m)) history.set(m.id, m); } catch (e: any) { if (e.code !== "ENOENT") throw e; }
+try { for (const m of unseal(readFileSync(storePath))) if (valid(m)) history.set(m.id, m); } catch (e: any) { if (e.code !== "ENOENT") throw e; }
 function remember(m: StoredMessage) {
   if (history.has(m.id)) return false;
   const previous = new Map(history);
@@ -61,7 +78,7 @@ function remember(m: StoredMessage) {
     history.delete(victim.id);
   }
   try {
-    writeFileSync(storePath + ".tmp", JSON.stringify([...history.values()]), { mode: 0o600 });
+    writeFileSync(storePath + ".tmp", seal([...history.values()]), { mode: 0o600 });
     renameSync(storePath + ".tmp", storePath);
   } catch (error) { history.clear(); for (const [id, entry] of previous) history.set(id, entry); throw error; }
   return true;
@@ -73,7 +90,7 @@ async function syncHistory() {
   syncing = true;
   try {
     const items = [...history.values()].filter(valid).sort((a,b) => Number(b.kind === "sos") - Number(a.kind === "sos"));
-    for (const m of items) { try { await pubsub.publish(topic, encoder.encode(JSON.stringify(m))); } catch { /* retry on next sync */ } }
+    for (const m of items) { try { await pubsub.publish(topic, seal(m)); } catch { /* retry on next sync */ } }
   } finally { syncing = false; }
 }
 const server = createServer((req,res) => {
@@ -82,7 +99,7 @@ const server = createServer((req,res) => {
     res.end(JSON.stringify({peerId:peer.peerId.toString(),peerCount:peer.getPeers().length,stored:history.size}));
   } else { res.statusCode=404; res.end(JSON.stringify({error:"Not found"})); }
 });
-const wss = new WebSocketServer({ server, maxPayload:65536, verifyClient: ({origin}) => {
+const wss = new WebSocketServer({ server, maxPayload:262144, verifyClient: ({origin}) => {
   if (!origin) return true;
   try { const u = new URL(origin); return ["localhost","127.0.0.1","[::1]"].includes(u.hostname) && ["http:","https:"].includes(u.protocol); } catch { return false; }
 }});
@@ -94,6 +111,7 @@ function broadcastPeerStatus() {
   const payload = JSON.stringify({
     type: "peer-status",
     peerCount: peer.getPeers().length,
+    peers: peer.getPeers().map(p=>p.toString()),
   });
 
   for (const client of wss.clients) {
@@ -135,7 +153,9 @@ socket.on("message", async (raw) => {
       sender: incoming.sender,
       text: incoming.text,
       timestamp: incoming.timestamp ?? Date.now(),
-      kind: incoming.kind === "sos" || (typeof incoming.text === "string" && incoming.text.startsWith("🚨")) ? "sos" : "chat",
+      kind: incoming.kind === "file" ? "file" : incoming.kind === "sos" || (typeof incoming.text === "string" && incoming.text.startsWith("🚨")) ? "sos" : "chat",
+      file: incoming.kind === "file" ? incoming.file : undefined,
+      origin: peer.peerId.toString(),
     } as StoredMessage;
     if (!valid(message)) return;
     if (remember(message)) emit(message);
@@ -155,8 +175,14 @@ wss.on("listening", () => {
 
 pubsub.addEventListener("message", (event) => {
   try {
-    const m = JSON.parse(decoder.decode(event.detail.data.subarray()));
-    if (valid(m) && remember(m)) emit(m);
+    const m = unseal(event.detail.data.subarray());
+    if (valid(m) && remember(m)) {
+      emit(m);
+      if (m.kind !== "receipt" && m.origin && m.origin !== peer.peerId.toString()) {
+        const receipt:StoredMessage = {id:createHash("sha256").update(m.id+":"+peer.peerId.toString()).digest("hex"),sender:peer.peerId.toString(),text:"Peer stored message",timestamp:Date.now(),kind:"receipt",receiptFor:m.id,origin:peer.peerId.toString()};
+        if (remember(receipt)) emit(receipt);
+      }
+    }
   } catch (error) { console.warn("Invalid message or storage failure", error); }
 });
 pubsub.subscribe(topic);
