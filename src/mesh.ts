@@ -1,3 +1,4 @@
+import { io, type Socket } from "socket.io-client";
 
 export type MeshMessage = {
   id: string;
@@ -32,7 +33,7 @@ const receiptListeners = new Set<(id:string)=>void>();
 export function subscribeToStored(listener:(id:string)=>void) { receiptListeners.add(listener); return ()=>{receiptListeners.delete(listener);}; }
 const seenMessageIds = new Set<string>();
 
-let socket: WebSocket | null = null;
+let socket: Socket | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
 
 let currentStatus: NetworkStatus = "disconnected";
@@ -78,24 +79,19 @@ function notifyListeners(message: MeshMessage) {
 
 function sendToBridge(message: MeshMessage) {
   pendingMessages.set(message.id,message);
-  if (!socket || socket.readyState !== WebSocket.OPEN) {
+  if (!socket || !socket.connected) {
     connectToBridge();
     return;
   }
 
-  socket.send(JSON.stringify({
-    type: "publish",
-    message,
-  }));
+  socket.emit("publish",message);
 }
 
 function connectToBridge() {
   if (
     typeof window === "undefined" ||
     !shouldReconnect ||
-    (socket &&
-      (socket.readyState === WebSocket.OPEN ||
-        socket.readyState === WebSocket.CONNECTING))
+    socket !== null
   ) {
     return;
   }
@@ -106,14 +102,12 @@ function connectToBridge() {
   const requestedPort = params.get("bridge");
   const bridgePort = requestedPort && /^\d{1,5}$/.test(requestedPort) && Number(requestedPort)>0 && Number(requestedPort)<=65535 ? requestedPort : "8787";
 
-  const connection = new WebSocket(
-    `ws://127.0.0.1:${bridgePort}`,
-  );
+  const connection = io(`http://127.0.0.1:${bridgePort}`,{transports:["polling"],autoConnect:false});
 
   socket = connection;
 
   // IMPORTANT: Update the UI when the bridge connection succeeds.
-  connection.addEventListener("open", () => {
+  connection.on("connect", () => {
     if (socket !== connection) return;
 
     console.info("Connected to MESHDROP network bridge.");
@@ -121,13 +115,13 @@ function connectToBridge() {
     setNetworkStatus("connected");
 
     // Send messages that were queued while disconnected.
-    for (const message of pendingMessages.values()) connection.send(JSON.stringify({type:"publish",message}));
+    for (const message of pendingMessages.values()) connection.emit("publish",message);
   });
 
   // Receive peer count and chat messages.
-  connection.addEventListener("message", (event) => {
+  connection.on("mesh", (payload: unknown) => {
     try {
-      const payload: unknown = JSON.parse(String(event.data));
+
 
       if (typeof payload !== "object" || payload === null) {
         return;
@@ -166,10 +160,8 @@ function connectToBridge() {
   });
 
   // Handle bridge disconnection and reconnect.
-  connection.addEventListener("close", () => {
+  connection.on("disconnect", () => {
     if (socket !== connection) return;
-
-    socket = null;
 
     setNetworkStatus("disconnected");
     setPeerCount(0);
@@ -184,9 +176,11 @@ function connectToBridge() {
     }
   });
 
-  connection.addEventListener("error", (error) => {
+  connection.on("connect_error", (error) => {
+    setNetworkStatus("disconnected");
     console.error("MESHDROP bridge connection error:", error);
   });
+  connection.connect();
 }
 
 export function subscribeToMessages(
@@ -252,7 +246,7 @@ export function disconnectFromBridge() {
     clearTimeout(reconnectTimer);
   }
 
-  socket?.close();
+  socket?.disconnect();
   socket = null;
 
   setNetworkStatus("disconnected");
