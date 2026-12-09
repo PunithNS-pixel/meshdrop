@@ -1,7 +1,7 @@
 
 import { createLibp2p } from "libp2p";
 import { gossipsub } from "@libp2p/gossipsub";
-import { createCipheriv, createDecipheriv, scryptSync, randomBytes, createHash, randomUUID } from "node:crypto";
+import { createCipheriv, createDecipheriv, scryptSync, randomBytes, createHash, randomUUID, generateKeyPairSync, createPrivateKey, createPublicKey, diffieHellman, hkdfSync, sign, verify } from "node:crypto";
 import { readFileSync, writeFileSync, renameSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { mdns } from "@libp2p/mdns";
@@ -60,15 +60,39 @@ const bridgePort = Number(
 
 const storeDir = process.env.MESH_DATA_DIR ?? `.meshdrop/${bridgePort}`;
 mkdirSync(storeDir, { recursive: true, mode: 0o700 });
+const identityPath=join(storeDir,"identity.json");
+let identity:{signPrivate:string;signPublic:string;boxPrivate:string;boxPublic:string};
+try {identity=JSON.parse(readFileSync(identityPath,"utf8"));} catch(e:any) {
+ if(e.code!=="ENOENT")throw e;
+ const a=generateKeyPairSync("ed25519"),b=generateKeyPairSync("x25519");
+ identity={signPrivate:a.privateKey.export({format:"pem",type:"pkcs8"}).toString(),signPublic:a.publicKey.export({format:"pem",type:"spki"}).toString(),boxPrivate:b.privateKey.export({format:"pem",type:"pkcs8"}).toString(),boxPublic:b.publicKey.export({format:"pem",type:"spki"}).toString()};
+ writeFileSync(identityPath,JSON.stringify(identity),{mode:0o600,flag:"wx"});
+}
+const publicIdentity={signPublic:identity.signPublic,boxPublic:identity.boxPublic};
+const fingerprint=(key:string)=>createHash("sha256").update(key).digest("hex");
+const ownId=fingerprint(identity.signPublic);
+function privateKeyFor(other:string, salt:Buffer) {
+ return Buffer.from(hkdfSync("sha256",diffieHellman({privateKey:createPrivateKey(identity.boxPrivate),publicKey:createPublicKey(other)}),salt,Buffer.from("meshdrop-private-v1"),32));
+}
+function encryptDirect(text:string,recipient:{signPublic:string;boxPublic:string}) {
+ const iv=randomBytes(12),key=privateKeyFor(recipient.boxPublic,iv),cipher=createCipheriv("aes-256-gcm",key,iv);
+ return {recipient:fingerprint(recipient.signPublic),senderKey:identity.boxPublic,recipientKey:recipient.boxPublic,iv:iv.toString("base64"),ciphertext:Buffer.concat([cipher.update(text,"utf8"),cipher.final(),cipher.getAuthTag()]).toString("base64")};
+}
+function decryptDirect(d:NonNullable<StoredMessage["direct"]>){
+ if(d.recipient!==ownId && d.senderKey!==identity.boxPublic)return undefined;
+ const iv=Buffer.from(d.iv,"base64"),raw=Buffer.from(d.ciphertext,"base64");
+ const key=privateKeyFor(d.recipient===ownId?d.senderKey:d.recipientKey,iv),cipher=createDecipheriv("aes-256-gcm",key,iv);
+ cipher.setAuthTag(raw.subarray(-16));return Buffer.concat([cipher.update(raw.subarray(0,-16)),cipher.final()]).toString("utf8");
+}
 const storePath = join(storeDir, roomKey ? "messages-"+topic.split("/").at(-1)+".bin" : "messages.json");
-type StoredMessage = { id: string; sender: string; text: string; timestamp: number; kind?: "sos" | "chat" | "file" | "receipt"; file?: {name:string; data:string}; origin?:string; receiptFor?:string; };
+type StoredMessage = { id: string; sender: string; text: string; timestamp: number; kind?: "sos" | "chat" | "file" | "receipt"; file?: {name:string; data:string}; origin?:string; receiptFor?:string; authorKey?:string; signature?:string; direct?:{recipient:string;senderKey:string;recipientKey:string;iv:string;ciphertext:string}; };
 const history = new Map<string, StoredMessage>();
 const MAX_AGE = 24 * 60 * 60 * 1000;
 const MAX_MESSAGES = 500;
 function valid(m: any): m is StoredMessage {
   return m && typeof m.id === "string" && m.id.length <= 100 && typeof m.sender === "string" && m.sender.length <= 100 && typeof m.text === "string" && m.text.length <= 8000 && (m.kind !== "file" || (typeof m.file?.name === "string" && m.file.name.length <= 200 && typeof m.file.data === "string" && m.file.data.length <= 174764 && /^[A-Za-z0-9+/]*={0,2}$/.test(m.file.data))) && (m.kind !== "receipt" || (typeof m.receiptFor === "string" && m.receiptFor.length <= 100 && typeof m.origin === "string")) && Number.isFinite(m.timestamp) && m.timestamp > Date.now() - MAX_AGE && m.timestamp < Date.now() + 60000;
 }
-try { for (const m of unseal(readFileSync(storePath))) if (valid(m)) history.set(m.id, m); } catch (e: any) { if (e.code !== "ENOENT") throw e; }
+try { for (const m of unseal(readFileSync(storePath))) if (valid(m) && authentic(m)) history.set(m.id, m); } catch (e: any) { if (e.code !== "ENOENT") throw e; }
 function remember(m: StoredMessage) {
   if (history.has(m.id)) return false;
   const previous = new Map(history);
@@ -84,7 +108,15 @@ function remember(m: StoredMessage) {
   } catch (error) { history.clear(); for (const [id, entry] of previous) history.set(id, entry); throw error; }
   return true;
 }
-function emit(m: StoredMessage) { io.emit("mesh",{type:"message",message:m}); }
+function visible(m:StoredMessage){
+ if(!m.direct)return m;
+ try {const text=decryptDirect(m.direct);return text===undefined?null:{...m,text};}catch{return null;}
+}
+function emit(m: StoredMessage) { const v=visible(m);if(v)io.emit("mesh",{type:"message",message:v}); }
+function signedBytes(m:StoredMessage){const {signature,...rest}=m;return Buffer.from(JSON.stringify(rest));}
+function signMessage(m:StoredMessage){m.authorKey=identity.signPublic;m.signature=sign(null,signedBytes(m),createPrivateKey(identity.signPrivate)).toString("base64");return m;}
+function authentic(m:StoredMessage){try{return !!m.authorKey&&!!m.signature&&verify(null,signedBytes(m),createPublicKey(m.authorKey),Buffer.from(m.signature,"base64"));}catch{return false;}}
+
 let syncing = false;
 async function syncHistory() {
   if (syncing || pubsub.getPeers(topic).length === 0) return;
@@ -104,10 +136,13 @@ const io = new SocketIOServer(server,{maxHttpBufferSize:262144,cors:{origin:/^ht
 server.listen(bridgePort,"127.0.0.1");
 io.on("connection", socket=>{
   socket.emit("mesh",{type:"status",peerId:peer.peerId.toString(),peerCount:peer.getPeers().length,peers:peer.getPeers().map(p=>p.toString())});
-  for(const m of history.values()) if(valid(m)) socket.emit("mesh",{type:"message",message:m});
+  socket.emit("mesh",{type:"identity",identity:publicIdentity});
+  for(const m of history.values()) if(valid(m)){const v=visible(m);if(v)socket.emit("mesh",{type:"message",message:v});}
   socket.on("publish",async incoming=>{
     try {
       const m:StoredMessage={id:incoming.id,sender:incoming.sender,text:incoming.text,timestamp:incoming.timestamp,kind:incoming.kind==="file"?"file":incoming.kind==="sos"?"sos":"chat",file:incoming.kind==="file"?incoming.file:undefined,origin:peer.peerId.toString()};
+      if(incoming.recipient && m.kind==="chat"){m.direct=encryptDirect(m.text,incoming.recipient);m.text="[Private message]";}
+      signMessage(m);
       if(!valid(m)){socket.emit("mesh",{type:"error",message:"Invalid message"});return;}
       if(remember(m))emit(m);
       socket.emit("mesh",{type:"stored",id:m.id});
@@ -133,10 +168,11 @@ function broadcastPeerStatus() {
 pubsub.addEventListener("message", async (event) => {
   try {
     const m = unseal(event.detail.data.subarray());
-    if (valid(m) && remember(m)) {
+    if (valid(m) && authentic(m) && remember(m)) {
       emit(m);
-      if (m.kind !== "receipt" && m.origin && m.origin !== peer.peerId.toString()) {
+      if (m.kind !== "receipt" && (!m.direct || m.direct.recipient===ownId) && m.origin && m.origin !== peer.peerId.toString()) {
         const receipt:StoredMessage = {id:createHash("sha256").update(m.id+":"+peer.peerId.toString()).digest("hex"),sender:peer.peerId.toString(),text:"Peer stored message",timestamp:Date.now(),kind:"receipt",receiptFor:m.id,origin:peer.peerId.toString()};
+        signMessage(receipt);
         if (remember(receipt)) { emit(receipt); try { await pubsub.publish(topic,seal(receipt)); } catch {} }
       }
     }
