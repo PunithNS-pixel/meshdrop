@@ -1,7 +1,7 @@
 
 import { createLibp2p } from "libp2p";
 import { gossipsub } from "@libp2p/gossipsub";
-import { createCipheriv, createDecipheriv, scryptSync, randomBytes, createHash, randomUUID, generateKeyPairSync, createPrivateKey, createPublicKey, diffieHellman, hkdfSync, sign, verify } from "node:crypto";
+import { createCipheriv, createDecipheriv, scryptSync, randomBytes, createHash, generateKeyPairSync, createPrivateKey, createPublicKey, diffieHellman, hkdfSync, sign, verify } from "node:crypto";
 import { readFileSync, writeFileSync, renameSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { mdns } from "@libp2p/mdns";
@@ -113,7 +113,7 @@ function visible(m:StoredMessage){
  try {const text=decryptDirect(m.direct);return text===undefined?null:{...m,text};}catch{return null;}
 }
 function emit(m: StoredMessage) { const v=visible(m);if(v)io.emit("mesh",{type:"message",message:v}); }
-function signedBytes(m:StoredMessage){const {signature,...rest}=m;return Buffer.from(JSON.stringify(rest));}
+function signedBytes(m:StoredMessage){const {signature: _signature,...rest}=m;return Buffer.from(JSON.stringify(rest));}
 function signMessage(m:StoredMessage){m.authorKey=identity.signPublic;m.signature=sign(null,signedBytes(m),createPrivateKey(identity.signPrivate)).toString("base64");return m;}
 function authentic(m:StoredMessage){try{return !!m.authorKey&&!!m.signature&&verify(null,signedBytes(m),createPublicKey(m.authorKey),Buffer.from(m.signature,"base64"));}catch{return false;}}
 
