@@ -5,6 +5,7 @@ import {
   subscribeToMessages,
   subscribeToStored,
   subscribeToPeers,
+  subscribeToLanPeers,
   subscribeToIdentity,
   type PublicIdentity,
   subscribeToNetworkStatus,
@@ -31,6 +32,7 @@ export default function App() {
   const [messages, setMessages] = useState<MeshMessage[]>([]);
   const [outgoing, setOutgoing] = useState<Record<string,boolean>>({});
   const [peers,setPeers]=useState<string[]>([]);
+  const [lanPeers,setLanPeers]=useState<string[]>([]);
   const [fileError,setFileError]=useState("");
   const [identity,setIdentity]=useState<PublicIdentity>();
   const [contact,setContact]=useState("");
@@ -42,6 +44,7 @@ export default function App() {
   useEffect(() => {
     const unsubscribeIdentity=subscribeToIdentity(setIdentity);
     const unsubscribePeers=subscribeToPeers(setPeers);
+    const unsubscribeLanPeers=subscribeToLanPeers(setLanPeers);
     const unsubscribeStored = subscribeToStored(id => setOutgoing(previous => ({...previous,[id]:true})));
     const unsubscribeMessages = subscribeToMessages((message) => {
       setMessages((previous) => {
@@ -62,6 +65,7 @@ export default function App() {
     return () => {
       unsubscribeIdentity();
       unsubscribePeers();
+      unsubscribeLanPeers();
       unsubscribeStored();
       unsubscribeMessages();
       unsubscribeStatus();
@@ -158,6 +162,7 @@ export default function App() {
           </div>
 
           <div className="network-info"><div><strong>Direct links</strong><div aria-label="Local network topology">This device {peers.map(p=><div key={p} title={p}>↳ {p.slice(0,14)}…</div>)}</div></div></div>
+          <div className="network-info"><div><strong>Android LAN peers: {lanPeers.length}</strong><p>Peers with a successful recent sync (last 30 seconds).</p>{lanPeers.map(p=><div key={p} title={p}>↳ {p.slice(0,12)}…</div>)}</div></div>
           <div><strong>Private chat</strong><p>Exchange contact cards in person or over a trusted channel.</p><button disabled={!identity} onClick={()=>{if(identity)void navigator.clipboard.writeText(JSON.stringify(identity)).catch(()=>setFileError("Clipboard unavailable"));}}>Copy my contact card</button><textarea aria-label="Recipient contact card" placeholder="Paste recipient card (empty = broadcast)" value={contact} onChange={e=>setContact(e.target.value)}/></div>
           <div className="sidebar-note">
             <strong>Prototype status</strong>
