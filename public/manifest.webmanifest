@@ -1,0 +1,18 @@
+{
+  "id": "/",
+  "name": "MeshDrop",
+  "short_name": "MeshDrop",
+  "start_url": "/?bridge=8787",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#111111",
+  "icons": [
+    {
+      "src": "/meshdrop-app.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}
