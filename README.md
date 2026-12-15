@@ -56,3 +56,7 @@ Copy the public contact card on device B and paste it into device A's recipient 
 
 ## Installation note
 Run npm install rather than npm ci on this revision because the dependency lockfile needs regeneration for mDNS and Socket.IO. Node 22.15+ may not meet all dependency engine requirements; use Node 24 LTS if available. Run npm run build and npm run lint before the demo. The new networking and security code is not runtime tested.
+
+## Release candidate validation
+
+See [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) for developer-reported local test evidence, current release gates and scope. Run `node scripts/benchmark.mjs 8787 8789 20` with two connected local test peers. The benchmark writes real messages; use disposable storage. New release-branch changes require runtime validation before tagging.
