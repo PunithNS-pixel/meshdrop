@@ -11,11 +11,11 @@ if [ ! -f dist/index.html ]; then
   exit 1
 fi
 if [ ! -d node_modules ]; then
-  echo "Run npm ci --omit=dev first, then install tsx as documented."
+  echo "Run npm ci --omit=dev first."
   exit 1
 fi
 node scripts/local-ui.mjs &
 ui=$!
 trap 'kill "$ui" 2>/dev/null || true' EXIT
 echo "Open http://127.0.0.1:5173/?bridge=8787 on this phone"
-npm run peer -- "$@"
+node network/peer.ts "$@"
