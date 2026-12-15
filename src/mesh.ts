@@ -33,6 +33,9 @@ const peerCountListeners = new Set<PeerCountListener>();
 const peerListListeners = new Set<(peers:string[])=>void>();
 let currentPeers:string[]=[];
 export function subscribeToPeers(listener:(peers:string[])=>void){peerListListeners.add(listener);listener(currentPeers);return ()=>{peerListListeners.delete(listener);};}
+const lanPeerListeners=new Set<(peers:string[])=>void>();
+let currentLanPeers:string[]=[];
+export function subscribeToLanPeers(listener:(peers:string[])=>void){lanPeerListeners.add(listener);listener(currentLanPeers);return ()=>{lanPeerListeners.delete(listener);};}
 const pendingMessages = new Map<string, MeshMessage>();
 const receiptListeners = new Set<(id:string)=>void>();
 export function subscribeToStored(listener:(id:string)=>void) { receiptListeners.add(listener); return ()=>{receiptListeners.delete(listener);}; }
@@ -137,12 +140,14 @@ function connectToBridge() {
         id?: string;
         peerCount?: number;
         peers?: string[];
+        lanPeers?: string[];
         identity?:PublicIdentity;
         message?: MeshMessage;
       };
 
       if(data.type==="identity"&&data.identity){identity=data.identity;for(const fn of identityListeners)fn(identity);}
       if(Array.isArray(data.peers)){currentPeers=data.peers.filter(x=>typeof x==="string");for(const fn of peerListListeners)fn(currentPeers);}
+      if(Array.isArray(data.lanPeers)){currentLanPeers=data.lanPeers.filter(x=>typeof x==="string");for(const fn of lanPeerListeners)fn(currentLanPeers);}
       if(data.type==="stored" && typeof data.id==="string") { pendingMessages.delete(data.id); for(const listener of receiptListeners) listener(data.id); }
       if (
         typeof data.peerCount === "number" &&
@@ -173,6 +178,7 @@ function connectToBridge() {
     setNetworkStatus("disconnected");
     setPeerCount(0);
     currentPeers=[];for(const fn of peerListListeners)fn(currentPeers);
+    currentLanPeers=[];for(const fn of lanPeerListeners)fn(currentLanPeers);
 
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
