@@ -107,7 +107,7 @@ function connectToBridge() {
   const requestedPort = params.get("bridge");
   const bridgePort = requestedPort && /^\d{1,5}$/.test(requestedPort) && Number(requestedPort)>0 && Number(requestedPort)<=65535 ? requestedPort : "8787";
 
-  const connection = io(`http://127.0.0.1:${bridgePort}`,{transports:["polling"],autoConnect:false});
+  const connection = io(`http://127.0.0.1:${bridgePort}`,{transports:["polling"],autoConnect:false,reconnection:true});
 
   socket = connection;
 
@@ -178,12 +178,15 @@ function connectToBridge() {
       clearTimeout(reconnectTimer);
     }
 
-    if (shouldReconnect) {
-      reconnectTimer = setTimeout(connectToBridge, 2000);
+    if (shouldReconnect && !connection.active) {
+      reconnectTimer = setTimeout(() => {
+        if (shouldReconnect && socket === connection) connection.connect();
+      }, 2000);
     }
   });
 
   connection.on("connect_error", (error) => {
+    if (socket !== connection) return;
     setNetworkStatus("disconnected");
     console.error("MESHDROP bridge connection error:", error);
   });
