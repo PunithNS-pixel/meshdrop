@@ -22,6 +22,7 @@ final class MeshEngine implements AutoCloseable {
     final Map<String,JSONObject> history=new LinkedHashMap<>();
     final ConcurrentHashMap<String,Target> targets=new ConcurrentHashMap<>();
     final ConcurrentHashMap<String,Long> successful=new ConcurrentHashMap<>();
+    final Set<Socket> activeSockets=ConcurrentHashMap.newKeySet();
     final ScheduledExecutorService timer=Executors.newSingleThreadScheduledExecutor();
     final ExecutorService writes=Executors.newSingleThreadExecutor();
     final ThreadPoolExecutor inbound=pool(2), outbound=pool(3);
@@ -67,6 +68,7 @@ final class MeshEngine implements AutoCloseable {
         int p=parts.length==2?Integer.parseInt(parts[1]):PORT;
         if(p<1||p>65535)throw new IllegalArgumentException("Invalid port");
         InetSocketAddress a=new InetSocketAddress(parts[0],p);
+        if(!localAddress(a.getAddress()))throw new IllegalArgumentException("Use a local-network IPv4 address");
         targets.put(a.getAddress().getHostAddress()+":"+p,new Target(a,true));
     }
     static boolean field(JSONObject m,String k,int max){return m.opt(k) instanceof String&&m.optString(k).length()<=max;}
@@ -152,6 +154,7 @@ final class MeshEngine implements AutoCloseable {
                 crypto.sign(m);
                 if(!valid(m))throw new IllegalArgumentException("Message or file is too large");
                 synchronized(this){
+                    if(closed)throw new IllegalStateException("Peer stopped");
                     Map<String,JSONObject> old=new LinkedHashMap<>(history);history.put(m.getString("id"),m);
                     try{persist();}catch(Exception e){history.clear();history.putAll(old);throw e;}
                 }
@@ -201,8 +204,9 @@ final class MeshEngine implements AutoCloseable {
         if(!id.matches("[a-f0-9]{64}")||id.equals(crypto.ownId))throw new IOException("Invalid or own peer");
         return id;
     }
+    static boolean localAddress(InetAddress a){return a instanceof Inet4Address&&(a.isSiteLocalAddress()||a.isLinkLocalAddress()||a.isLoopbackAddress());}
     void addTarget(InetAddress address,int port){
-        if(!(address instanceof Inet4Address)||port<1||port>65535||closed)return;
+        if(!localAddress(address)||port<1||port>65535||closed)return;
         String key=address.getHostAddress()+":"+port;
         Target existing=targets.get(key);
         if(existing!=null){existing.seen=System.currentTimeMillis();return;}
@@ -231,33 +235,42 @@ final class MeshEngine implements AutoCloseable {
             for(InetAddress a:addresses)try{d.send(new DatagramPacket(raw,raw.length,a,DISCOVERY_PORT));}catch(IOException ignored){}
         }catch(Exception ignored){}
     }
+    ScheduledFuture<?> deadline(Socket s){
+        activeSockets.add(s);
+        return timer.schedule(()->{try{s.close();}catch(IOException ignored){}},15,TimeUnit.SECONDS);
+    }
+    void markPeer(String id){if(successful.size()<64||successful.containsKey(id))successful.put(id,System.currentTimeMillis());}
     void tick(){
         if(closed)return;
+        peerCount();
         announce();
         long now=System.currentTimeMillis();
         targets.entrySet().removeIf(e->!e.getValue().manual&&now-e.getValue().seen>45000);
         for(Target t:targets.values()){
             if(t.busy)continue;t.busy=true;
             try{outbound.execute(()->{
-                try(Socket s=new Socket()){
-                    s.connect(t.address,3000);s.setSoTimeout(8000);
-                    sendPacket(s,packet(true));
-                    JSONObject p=readPacket(s);String node=verifyPacket(p);merge(p.getJSONArray("messages"));successful.put(node,System.currentTimeMillis());
-                }catch(Exception ignored){}finally{t.busy=false;}
+                Socket s=new Socket();ScheduledFuture<?> alarm=null;
+                try(Socket socket=s){
+                    alarm=deadline(socket);socket.connect(t.address,3000);socket.setSoTimeout(8000);
+                    sendPacket(socket,packet(true));
+                    JSONObject p=readPacket(socket);String node=verifyPacket(p);merge(p.getJSONArray("messages"));markPeer(node);
+                }catch(Exception ignored){}finally{if(alarm!=null)alarm.cancel(false);activeSockets.remove(s);t.busy=false;}
             });}catch(RejectedExecutionException e){t.busy=false;}
         }
     }
     void acceptLoop(){
         while(!closed){
             try{
-                Socket s=server.accept();s.setSoTimeout(8000);
+                Socket s=server.accept();if(!localAddress(s.getInetAddress())||closed){s.close();continue;}s.setSoTimeout(8000);
+                ScheduledFuture<?> alarm;
+                try{alarm=deadline(s);}catch(RejectedExecutionException e){activeSockets.remove(s);s.close();continue;}
                 try{inbound.execute(()->{
                     try(Socket socket=s){
                         JSONObject p=readPacket(socket);String node=verifyPacket(p);merge(p.getJSONArray("messages"));
-                        sendPacket(socket,packet(true));successful.put(node,System.currentTimeMillis());
+                        sendPacket(socket,packet(true));markPeer(node);
                         addTarget(socket.getInetAddress(),p.getInt("port"));
-                    }catch(Exception ignored){}
-                });}catch(RejectedExecutionException e){s.close();}
+                    }catch(Exception ignored){}finally{alarm.cancel(false);activeSockets.remove(s);}
+                });}catch(RejectedExecutionException e){alarm.cancel(false);activeSockets.remove(s);s.close();}
             }catch(IOException e){if(!closed)warning="Peer listener unavailable";}
         }
     }
@@ -272,9 +285,11 @@ final class MeshEngine implements AutoCloseable {
         byte[] raw=new byte[len];in.readFully(raw);
         return new JSONObject(new String(crypto.open(raw),StandardCharsets.UTF_8));
     }
-    @Override public void close(){
+    @Override public synchronized void close(){
         closed=true;
         timer.shutdownNow();writes.shutdown();inbound.shutdownNow();outbound.shutdownNow();
+        for(Socket s:activeSockets)try{s.close();}catch(IOException ignored){}
+        activeSockets.clear();
         try{server.close();}catch(IOException ignored){}
         if(discovery!=null)discovery.close();
         if(multicast!=null&&multicast.isHeld())try{multicast.release();}catch(Exception ignored){}
