@@ -244,7 +244,7 @@ public final class MainActivity extends Activity {
                 JSONObject c=new JSONObject(card.getText().toString().trim());MeshCrypto.checkCard(c);
                 String id=MeshCrypto.hash(c.getString("signPublic"));
                 new AlertDialog.Builder(this).setTitle("Verify recipient fingerprint")
-                    .setMessage(id+"\n\nConfirm this matches the recipient's trusted contact card.").setNegativeButton("Cancel",null)
+                    .setMessage("Signing: "+id+"\n\nEncryption: "+MeshCrypto.hash(c.getString("boxPublic"))+"\n\nVerify both fingerprints with the recipient.").setNegativeButton("Cancel",null)
                     .setPositiveButton("Verified",(x,y)->{contact=c;mode.setText("Private chat · "+id.substring(0,10));d.dismiss();}).show();
             }catch(Exception ex){card.setError("Invalid contact card");}
         }));
