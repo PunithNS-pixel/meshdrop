@@ -1,0 +1,18 @@
+plugins { id 'com.android.application' }
+android {
+    namespace 'com.meshdrop.app'
+    compileSdk 35
+    defaultConfig {
+        applicationId 'com.meshdrop.app'
+        minSdk 26
+        targetSdk 35
+        versionCode 1
+        versionName '1.0.0-preview'
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    packaging { resources { excludes += ['META-INF/versions/9/OSGI-INF/MANIFEST.MF', 'META-INF/DEPENDENCIES', 'META-INF/LICENSE*', 'META-INF/NOTICE*'] } }
+}
+dependencies { implementation 'org.bouncycastle:bcprov-jdk18on:1.80' }
