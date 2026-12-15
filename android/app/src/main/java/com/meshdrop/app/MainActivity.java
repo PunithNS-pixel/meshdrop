@@ -234,7 +234,7 @@ public final class MainActivity extends Activity {
             try{ClipboardManager cb=(ClipboardManager)getSystemService(CLIPBOARD_SERVICE);cb.setPrimaryClip(ClipData.newPlainText("MeshDrop public contact",e.crypto.card().toString()));toast("Public contact card copied");}
             catch(Exception ex){toast("Could not copy contact");}
         }));
-        form.addView(text("Your signing fingerprint:\n"+e.crypto.ownId,11,MUTED,false));
+        try{form.addView(text("Signing fingerprint:\n"+e.crypto.ownId+"\nEncryption fingerprint:\n"+MeshCrypto.hash(e.crypto.boxPublic),11,MUTED,false));}catch(Exception ignored){}
         EditText card=field(contact==null?"":contact.toString(),"Paste recipient contact card",4096);card.setMinLines(3);card.setMaxLines(6);form.addView(card);
         AlertDialog d=new AlertDialog.Builder(this).setTitle("Private chat").setView(form)
             .setNegativeButton("Cancel",null).setNeutralButton("Broadcast",(di,w)->{contact=null;mode.setText("Broadcast · visible to room members");})
