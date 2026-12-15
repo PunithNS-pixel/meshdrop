@@ -12,6 +12,7 @@ import { noise } from "@libp2p/noise";
 import { yamux } from "@libp2p/yamux";
 import { identify } from "@libp2p/identify";
 import { multiaddr } from "@multiformats/multiaddr";
+import { startAndroidLan } from "./android-lan.mjs";
 
 const targetAddress = process.argv[2];
 const protocol = "/meshdrop/chat/1.0.0";
@@ -126,16 +127,18 @@ async function syncHistory() {
     for (const m of items) { try { await pubsub.publish(topic, seal(m)); } catch { /* retry on next sync */ } }
   } finally { syncing = false; }
 }
+let androidLan: ReturnType<typeof startAndroidLan> | undefined;
+const lanPeers = () => androidLan?.peerIds() ?? [];
 const server = createServer((req,res) => {
   res.setHeader("Content-Type","application/json");
   if (req.method === "GET" && req.url === "/health") {
-    res.end(JSON.stringify({peerId:peer.peerId.toString(),peerCount:peer.getPeers().length,stored:history.size}));
+    res.end(JSON.stringify({peerId:peer.peerId.toString(),peerCount:peer.getPeers().length,stored:history.size,lanPeerCount:lanPeers().length,lanPeers:lanPeers()}));
   } else { res.statusCode=404; res.end(JSON.stringify({error:"Not found"})); }
 });
 const io = new SocketIOServer(server,{maxHttpBufferSize:262144,cors:{origin:/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/},allowRequest:(req,cb)=>{const origin=req.headers.origin;cb(null,!origin||/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin));}});
 server.listen(bridgePort,"127.0.0.1");
 io.on("connection", socket=>{
-  socket.emit("mesh",{type:"status",peerId:peer.peerId.toString(),peerCount:peer.getPeers().length,peers:peer.getPeers().map(p=>p.toString())});
+  socket.emit("mesh",{type:"status",peerId:peer.peerId.toString(),peerCount:peer.getPeers().length,peers:peer.getPeers().map(p=>p.toString()),lanPeers:lanPeers()});
   socket.emit("mesh",{type:"identity",identity:publicIdentity});
   for(const m of history.values()) if(valid(m)){const v=visible(m);if(v)socket.emit("mesh",{type:"message",message:v});}
   socket.on("publish",async incoming=>{
@@ -160,14 +163,14 @@ function broadcastPeerStatus() {
     type: "peer-status",
     peerCount: peer.getPeers().length,
     peers: peer.getPeers().map(p=>p.toString()),
+    lanPeers: lanPeers(),
   });
 
   io.emit("mesh",JSON.parse(payload));
 }
 
-pubsub.addEventListener("message", async (event) => {
+async function receiveMessage(m: unknown) {
   try {
-    const m = unseal(event.detail.data.subarray());
     if (valid(m) && authentic(m) && remember(m)) {
       emit(m);
       if (m.kind !== "receipt" && (!m.direct || m.direct.recipient===ownId) && m.origin && m.origin !== peer.peerId.toString()) {
@@ -177,8 +180,34 @@ pubsub.addEventListener("message", async (event) => {
       }
     }
   } catch (error) { console.warn("Invalid message or storage failure", error); }
+}
+pubsub.addEventListener("message", async (event) => {
+  try { await receiveMessage(unseal(event.detail.data.subarray())); }
+  catch (error) { console.warn("Invalid network frame", error); }
 });
 pubsub.subscribe(topic);
+if (process.env.MESH_ANDROID_LAN === "on") {
+  androidLan = startAndroidLan({
+    node: ownId,
+    room: topic.split("/").at(-1),
+    seal,
+    unseal,
+    snapshot: () => [...history.values()].filter(valid),
+    receive: async (messages: unknown[]) => {
+      for (const m of messages) {
+        if (!valid(m) || !["chat", "sos", "file", "receipt"].includes(m.kind ?? "") ||
+            typeof m.authorKey !== "string" || m.authorKey.length > 512 ||
+            typeof m.signature !== "string" || m.signature.length > 128 ||
+            Buffer.byteLength(JSON.stringify(m)) > 262144) continue;
+        await receiveMessage(m);
+      }
+    },
+    onChange: broadcastPeerStatus,
+    port: Number(process.env.MESH_ANDROID_PORT ?? 8799),
+    target: process.env.MESH_ANDROID_TARGET ?? "",
+    discovery: process.env.MESH_ANDROID_DISCOVERY !== "off",
+  });
+}
 const syncTimer = setInterval(() => void syncHistory(), 15000);
 
 console.log("Subscribed to topic:", topic);
@@ -293,6 +322,7 @@ if (targetAddress) {
 
 process.on("SIGINT", async () => {
   clearInterval(syncTimer);
+  androidLan?.close();
   io.close();
   server.close();
   await peer.stop();
